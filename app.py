@@ -1,89 +1,82 @@
-import streamlit as st
+from __future__ import annotations
+
 import pandas as pd
-import numpy as np
-from mlxtend.frequent_patterns import association_rules, apriori
+import streamlit as st
+from mlxtend.frequent_patterns import apriori, association_rules
 
-#load dfset
-df = pd.read_csv('bread basket.csv')
-df['datetime'] = pd.to_datetime(df['date_time'], format="%d-%m-%Y %H:%M")
+DATA_PATH = "bread basket.csv"
+MIN_SUPPORT = 0.01
+METRIC = "lift"
+MIN_THRESHOLD = 1
 
-# df["month"] = df["date_time"].dt.month
-# df["day"] = df["date_time"].dt.weekday
-# df["hour"] = df["date_time"].dt.hour
-df["month"] = df["datetime"].dt.month
-df["day"] = df["datetime"].dt.weekday
 
-df["month"].replace([i for i in range(1,13)], ['January', 'February', 'March', 'April', 'May', 'June', 'July', 'August', 'September', 'October', 'November', 'December'], inplace=True)
-df["day"].replace([i for i in range(7)], ['Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday', 'Sunday'], inplace=True)
+@st.cache_data
+def load_data(path: str = DATA_PATH) -> pd.DataFrame:
+    """Baca dan siapkan dataset sekali saja; hasilnya di-cache untuk setiap rerun."""
+    df = pd.read_csv(path)
+    dt = pd.to_datetime(df.pop("date_time"), format="%d-%m-%Y %H:%M")
+    df["month"] = dt.dt.month_name()
+    df["day"] = dt.dt.day_name()
+    return df
 
-st.title('Bread Basket Analysis menggunakan apriori') 
 
-def get_data(period_day = '', weekday_weekend = '', month = '', day = ''):
-    data = df.copy()
-    filtered = data.loc[
-        (data["period_day"].str.contains(period_day)) & 
-        (data["weekday_weekend"].str.contains(weekday_weekend)) &
-        (data["month"].str.contains(month)) &
-        (data["day"].str.contains(day.title()))
-    ]
-    return filtered if filtered.shape[0] > 0 else "Data tidak ditemukan"
+@st.cache_data(show_spinner="Menghitung aturan asosiasi...")
+def mine_rules(period_day: str, weekday_weekend: str, month: str, day: str) -> pd.DataFrame | None:
+    """Jalankan Apriori untuk satu kombinasi filter.
 
-def user_input_features():
-    item = st.selectbox('Pilih Item', df['Item'].unique())
-    period_day = st.selectbox('Pilih Waktu', ['Morning', 'Afternoon', 'Evening'])
-    weekday_weekend = st.selectbox('Pilih Hari', ['Weekday', 'Weekend'])
-    month = st.select_slider('Pilih Bulan', df['month'].unique())
-    day = st.select_slider('Pilih Hari', df['day'].unique())
-    return item, period_day, weekday_weekend, month, day
+    Di-cache per kombinasi filter, sehingga mengganti item saja tidak memicu
+    perhitungan ulang. Mengembalikan None jika tidak ada transaksi yang cocok.
+    """
+    df = load_data()
+    mask = (
+        (df["period_day"] == period_day)
+        & (df["weekday_weekend"] == weekday_weekend)
+        & (df["month"] == month)
+        & (df["day"] == day)
+    )
+    data = df.loc[mask, ["Transaction", "Item"]]
+    if data.empty:
+        return None
 
-item, period_day, weekday_weekend, month, day = user_input_features()
-data = get_data(period_day.lower(), weekday_weekend.lower(), month, day)
+    # Matriks one-hot boolean: baris = transaksi, kolom = item.
+    basket = pd.crosstab(data["Transaction"], data["Item"]).gt(0)
 
-def encode(x):
-    if x <= 0:
-        return 0
-    if x >= 1:
-        return 1
+    frequent_itemsets = apriori(basket, min_support=MIN_SUPPORT, use_colnames=True)
+    if frequent_itemsets.empty:
+        return pd.DataFrame(columns=["antecedents", "consequents", "support", "confidence", "lift"])
 
-if type(data) != type("No Result"):
-    item_count = data.groupby(["Transaction","Item"]).size().reset_index(name="Count")
-    item_count_pivot = item_count.pivot_table(index='Transaction',columns='Item',values='Count',aggfunc="sum").fillna(0)
-    item_count_pivot = item_count_pivot.applymap(encode)
+    rules = association_rules(
+        frequent_itemsets,
+        num_itemsets=len(basket),
+        metric=METRIC,
+        min_threshold=MIN_THRESHOLD,
+    )[["antecedents", "consequents", "support", "confidence", "lift"]]
+    return rules.sort_values("confidence", ascending=False)
 
-    support = 0.01
-    frequent_itemsets = apriori(item_count_pivot, min_support=support, use_colnames=True)
-    metric = 'lift'
-    min_threshold = 1
-    rules = association_rules(frequent_itemsets, metric=metric, min_threshold=min_threshold)[['antecedents', 'consequents', 'support', 'confidence', 'lift']]
-    rules.sort_values('confidence', ascending=False, inplace=True)
 
-def parse_list(x):
-    x = list(x)
-    if len(x) == 1:
-        return x[0]
-    elif len(x) > 1:
-        return ", ".join(x)
-    
-def return_item_df(item_antecedents):
-    data = rules[["antecedents", "consequents"]].copy()
+def recommend(rules: pd.DataFrame, item: str) -> str | None:
+    """Ambil consequent dari aturan dengan confidence tertinggi untuk antecedent {item}."""
+    target = frozenset([item])
+    match = rules.loc[rules["antecedents"].map(lambda a: a == target), "consequents"]
+    return None if match.empty else ", ".join(match.iloc[0])
 
-    data["antecedents"] = data["antecedents"].apply(parse_list)
-    data["consequents"] = data["consequents"].apply(parse_list)
 
-    filtered_data = data.loc[data["antecedents"] == item_antecedents]
-    
-    if filtered_data.shape[0] > 0:  # Cek apakah data tersedia
-        return list(filtered_data.iloc[0, :])
-    else:
-        return None  # Kembalikan None jika tidak ada data yang sesuai
+df = load_data()
 
-if type(data) != type("No Result"):
-    result = return_item_df(item)
-    
-    if result is not None:
-        st.markdown("Hasil Rekomendasi : ")
-        st.success(f"Jika konsumen membeli **{item}**, maka membeli **{result[1]}** secara bersamaan")
-    else:
-        st.error("Tidak ada rekomendasi yang ditemukan untuk item ini.")
-else:
+st.title("Bread Basket Analysis menggunakan apriori")
+
+item = st.selectbox("Pilih Item", df["Item"].unique())
+period_day = st.selectbox("Pilih Waktu", ["Morning", "Afternoon", "Evening"])
+weekday_weekend = st.selectbox("Pilih Hari", ["Weekday", "Weekend"])
+month = st.select_slider("Pilih Bulan", df["month"].unique())
+day = st.select_slider("Pilih Hari", df["day"].unique())
+
+rules = mine_rules(period_day.lower(), weekday_weekend.lower(), month, day)
+
+if rules is None:
     st.error("Data tidak ditemukan")
+elif (result := recommend(rules, item)) is not None:
+    st.markdown("Hasil Rekomendasi : ")
+    st.success(f"Jika konsumen membeli **{item}**, maka membeli **{result}** secara bersamaan")
+else:
+    st.error("Tidak ada rekomendasi yang ditemukan untuk item ini.")
